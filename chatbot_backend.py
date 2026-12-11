@@ -11,18 +11,37 @@ from langgraph.graph.message import add_messages
 from database import pool  # also runs load_dotenv() for local use
 
 
-# NEW: read secrets from Streamlit Cloud first, then .env
 def _secret(name):
+    """Find a secret case-insensitively: Streamlit Secrets first, then env vars."""
+    wanted = name.lower()
     try:
-        return st.secrets[name]
+        for key in st.secrets.keys():
+            if str(key).lower() == wanted:
+                return st.secrets[key]
     except Exception:
-        return os.getenv(name)
+        pass
+    for key, value in os.environ.items():
+        if key.lower() == wanted:
+            return value
+    return None
 
 
-model = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-    google_api_key=_secret("GOOGLE_API_KEY"),  # CHANGED: passed explicitly
-)
+GOOGLE_API_KEY = _secret("GOOGLE_API_KEY")
+
+if not GOOGLE_API_KEY:
+    st.error("GOOGLE_API_KEY is missing from Streamlit Secrets or local .env")
+    st.stop()
+
+try:
+    model = ChatGoogleGenerativeAI(
+        model="gemini-3.5-flash-lite",
+        google_api_key=GOOGLE_API_KEY,
+    )
+except Exception as e:
+    # Show the error type and message only (never the key itself)
+    st.error(f"Gemini setup failed: {type(e).__name__}")
+    st.code(str(e).replace(GOOGLE_API_KEY, "***"))
+    st.stop()
 
 
 class ChatState(TypedDict):

@@ -7,13 +7,11 @@ from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-# Load local environment variables from .env (harmless on Streamlit Cloud)
 load_dotenv()
 
-# Streamlit Cloud Secrets first, then fall back to local .env
 try:
     DATABASE_URL = st.secrets["DATABASE_URL"]
-except Exception:  # CHANGED: was (KeyError, FileNotFoundError)
+except Exception:
     DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
@@ -21,13 +19,12 @@ if not DATABASE_URL:
         "DATABASE_URL is missing from Streamlit Secrets or local .env"
     )
 
-# Create PostgreSQL connection pool
 pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=1,
     max_size=10,
-    max_idle=60,   # NEW: close idle connections before Neon drops them
-    timeout=30,    # NEW: allow time for Neon cold start
+    max_idle=60,
+    timeout=30,
     kwargs={
         "autocommit": True,
         "prepare_threshold": 0,
