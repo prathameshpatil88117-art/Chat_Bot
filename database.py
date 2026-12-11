@@ -1,26 +1,42 @@
+
 import atexit
 import os
 
 import bcrypt
+import streamlit as st
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+# Load local environment variables from .env
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+# Get database URL from Streamlit Cloud Secrets,
+# or fall back to local .env for development.
+try:
+    DATABASE_URL = st.secrets["DATABASE_URL"]
+except (KeyError, FileNotFoundError):
+    DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
-    raise ValueError("DATABASE_URL is missing from .env")
+    raise ValueError(
+        "DATABASE_URL is missing from Streamlit Secrets or local .env"
+    )
 
+# Create PostgreSQL connection pool
 pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=1,
     max_size=10,
-    kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+    kwargs={
+        "autocommit": True,
+        "prepare_threshold": 0,
+        "row_factory": dict_row
+    },
     check=ConnectionPool.check_connection,
     open=True,
 )
+
 atexit.register(pool.close)
 
 
@@ -37,6 +53,7 @@ run("""
         password_hash TEXT NOT NULL
     )
 """)
+
 run("""
     CREATE TABLE IF NOT EXISTS chat_threads (
         thread_id TEXT PRIMARY KEY,
@@ -60,11 +77,16 @@ def create_user(username, password):
 
 def verify_user(username, password):
     """Return the user's ID, or None if the login is wrong."""
-    rows = run("SELECT id, password_hash FROM users WHERE username = %s", (username,))
+    rows = run(
+        "SELECT id, password_hash FROM users WHERE username = %s",
+        (username,)
+    )
     secret = password.encode()
+
     if rows and len(secret) <= 72:
         if bcrypt.checkpw(secret, rows[0]["password_hash"].encode()):
             return rows[0]["id"]
+
     return None
 
 
