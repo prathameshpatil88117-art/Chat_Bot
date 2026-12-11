@@ -1,4 +1,3 @@
-
 import atexit
 import os
 
@@ -8,14 +7,13 @@ from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-# Load local environment variables from .env
+# Load local environment variables from .env (harmless on Streamlit Cloud)
 load_dotenv()
 
-# Get database URL from Streamlit Cloud Secrets,
-# or fall back to local .env for development.
+# Streamlit Cloud Secrets first, then fall back to local .env
 try:
     DATABASE_URL = st.secrets["DATABASE_URL"]
-except (KeyError, FileNotFoundError):
+except Exception:  # CHANGED: was (KeyError, FileNotFoundError)
     DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
@@ -28,10 +26,12 @@ pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=1,
     max_size=10,
+    max_idle=60,   # NEW: close idle connections before Neon drops them
+    timeout=30,    # NEW: allow time for Neon cold start
     kwargs={
         "autocommit": True,
         "prepare_threshold": 0,
-        "row_factory": dict_row
+        "row_factory": dict_row,
     },
     check=ConnectionPool.check_connection,
     open=True,
@@ -79,7 +79,7 @@ def verify_user(username, password):
     """Return the user's ID, or None if the login is wrong."""
     rows = run(
         "SELECT id, password_hash FROM users WHERE username = %s",
-        (username,)
+        (username,),
     )
     secret = password.encode()
 
