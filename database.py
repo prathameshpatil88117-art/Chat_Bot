@@ -1,121 +1,146 @@
 import atexit
 import os
+from datetime import datetime
 
 import bcrypt
-import streamlit as st
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+from sqlalchemy import ForeignKey, Integer, Text, DateTime, create_engine, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 load_dotenv()
 
-try:
-    DATABASE_URL = st.secrets["DATABASE_URL"]
-except Exception:
-    DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 if not DATABASE_URL:
-    raise ValueError(
-        "DATABASE_URL is missing from Streamlit Secrets or local .env"
+    raise ValueError("DATABASE_URL is missing from .env")
+
+
+def _to_sqlalchemy_url(url):
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+    if url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+    return url
+
+
+engine = create_engine(
+    _to_sqlalchemy_url(DATABASE_URL),
+    pool_pre_ping=True,
+    pool_size=5,
+    max_overflow=5,
+    connect_args={"prepare_threshold": None},
+)
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class ChatThread(Base):
+
+    __tablename__ = "chat_threads"
+
+    thread_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
-pool = ConnectionPool(
+
+Base.metadata.create_all(engine)
+
+
+checkpoint_pool = ConnectionPool(
     conninfo=DATABASE_URL,
     min_size=1,
     max_size=10,
-    max_idle=60,
-    timeout=30,
-    kwargs={
-        "autocommit": True,
-        "prepare_threshold": 0,
-        "row_factory": dict_row,
-    },
+    kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
     check=ConnectionPool.check_connection,
     open=True,
 )
-
-atexit.register(pool.close)
-
-
-def run(query, params=()):
-    with pool.connection() as conn:
-        cursor = conn.execute(query, params)
-        return cursor.fetchall() if cursor.description else []
-
-
-run("""
-    CREATE TABLE IF NOT EXISTS users (
-        id SERIAL PRIMARY KEY,
-        username TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL
-    )
-""")
-
-run("""
-    CREATE TABLE IF NOT EXISTS chat_threads (
-        thread_id TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-""")
+atexit.register(checkpoint_pool.close)
 
 
 def create_user(username, password):
-    """Return False if the username is already taken."""
     hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-    rows = run(
-        "INSERT INTO users (username, password_hash) VALUES (%s, %s) "
-        "ON CONFLICT (username) DO NOTHING RETURNING id",
-        (username, hashed),
+
+    stmt = (
+        pg_insert(User)
+        .values(username=username, password_hash=hashed)
+        .on_conflict_do_nothing(index_elements=["username"])
+        .returning(User.id)
     )
-    return bool(rows)
+    with SessionLocal.begin() as session:
+        return session.execute(stmt).first() is not None
 
 
 def verify_user(username, password):
-    """Return the user's ID, or None if the login is wrong."""
-    rows = run(
-        "SELECT id, password_hash FROM users WHERE username = %s",
-        (username,),
-    )
+    with SessionLocal() as session:
+        row = session.execute(
+            select(User.id, User.password_hash).where(User.username == username)
+        ).first()
+
     secret = password.encode()
-
-    if rows and len(secret) <= 72:
-        if bcrypt.checkpw(secret, rows[0]["password_hash"].encode()):
-            return rows[0]["id"]
-
+    if row and len(secret) <= 72:
+        if bcrypt.checkpw(secret, row.password_hash.encode()):
+            return row.id
     return None
 
 
 def get_threads(user_id):
-    return run(
-        "SELECT thread_id, title FROM chat_threads "
-        "WHERE user_id = %s ORDER BY updated_at DESC",
-        (user_id,),
-    )
+    with SessionLocal() as session:
+        rows = session.execute(
+            select(ChatThread.thread_id, ChatThread.title)
+            .where(ChatThread.user_id == user_id)
+            .order_by(ChatThread.updated_at.desc())
+        ).all()
+    return [{"thread_id": r.thread_id, "title": r.title} for r in rows]
 
 
 def save_thread(user_id, thread_id, title):
-    """Create the chat, or move an existing one to the top."""
-    run(
-        "INSERT INTO chat_threads (thread_id, user_id, title) VALUES (%s, %s, %s) "
-        "ON CONFLICT (thread_id) DO UPDATE SET updated_at = now() "
-        "WHERE chat_threads.user_id = EXCLUDED.user_id",
-        (thread_id, user_id, title),
+    stmt = (
+        pg_insert(ChatThread)
+        .values(thread_id=thread_id, user_id=user_id, title=title)
+        .on_conflict_do_update(
+            index_elements=["thread_id"],
+            set_={"updated_at": func.now()},
+            where=ChatThread.user_id == user_id,
+        )
     )
+    with SessionLocal.begin() as session:
+        session.execute(stmt)
 
 
 def rename_thread(user_id, thread_id, title):
-    run(
-        "UPDATE chat_threads SET title = %s WHERE thread_id = %s AND user_id = %s",
-        (title, thread_id, user_id),
-    )
+    with SessionLocal.begin() as session:
+        session.execute(
+            update(ChatThread)
+            .where(ChatThread.thread_id == thread_id, ChatThread.user_id == user_id)
+            .values(title=title)
+        )
 
 
 def delete_thread(user_id, thread_id):
-    """Return True only if this user owned the chat."""
-    return bool(run(
-        "DELETE FROM chat_threads WHERE thread_id = %s AND user_id = %s "
-        "RETURNING thread_id",
-        (thread_id, user_id),
-    ))
+    stmt = (
+        delete(ChatThread)
+        .where(ChatThread.thread_id == thread_id, ChatThread.user_id == user_id)
+        .returning(ChatThread.thread_id)
+    )
+    with SessionLocal.begin() as session:
+        return session.execute(stmt).first() is not None
